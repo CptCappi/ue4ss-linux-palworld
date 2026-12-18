@@ -1,3 +1,4 @@
+#include <sys/uio.h>
 // ===========================================================================
 // UE4SS Linux Native Port
 // Copyright (c) 2026 BlackBookOfficial
@@ -1003,439 +1004,51 @@ namespace RC
                         return;
                     }
 
-                    UE4SS_DBG( "[UE4SS] dlsym: GUObjectArray not found (stripped binary?), trying heuristic scan...\n");
 
-                    struct SegmentInfo {
-                        uint8_t* start;
-                        size_t size;
-                        bool writable;
-                        bool executable;
-                    };
-
-                    // Collect segments only from the main executable (first dl_iterate_phdr entry
-                    // with empty dlpi_name, or name matching the game binary), PLUS anonymous
-                    // writable regions from /proc/self/maps. The live GUObjectArray is heap-
-                    // allocated by the engine and lives in an anonymous mmap region that
-                    // dl_iterate_phdr does not enumerate (it only reports file-backed PT_LOAD
-                    // segments). Without scanning anonymous writable memory, the heuristic data
-                    // scan cannot find the real GUObjectArray.
-                    auto collect_main_exe_segments = []() -> std::vector<SegmentInfo> {
-                        std::vector<SegmentInfo> segs;
-                        std::string main_exe_path;
-                        {
-                            char buf[1024]{};
-                            ssize_t len = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
-                            if (len > 0) main_exe_path = std::string(buf, static_cast<size_t>(len));
-                        }
-
-                        dl_iterate_phdr([](struct dl_phdr_info* info, size_t, void* data) -> int {
-                            auto* segs = static_cast<std::vector<SegmentInfo>*>(data);
-                            const char* name = info->dlpi_name;
-                            // Main executable has empty name or matches /proc/self/exe
-                            bool is_main = (!name || name[0] == '\0');
-                            if (!is_main) {
-                                // Check if this shared library is the game binary itself
-                                // (some systems report the exe path as the name)
-                                std::string nm(name);
-                                if (nm.find("PalServer-Linux-Shipping") != std::string::npos)
-                                {
-                                    is_main = true;
-                                }
-                            }
-                            if (!is_main) return 0;
-                            UE4SS_DBG("[UE4SS] collect_main_exe_segments: dlpi_name='%s', dlpi_addr=%p\n",
-                                      name ? name : "(null)", (void*)info->dlpi_addr);
-
-                            for (int i = 0; i < info->dlpi_phnum; i++) {
-                                const ElfW(Phdr)* phdr = &info->dlpi_phdr[i];
-                                if (phdr->p_type == PT_LOAD) {
-                                    uint8_t* seg_start = reinterpret_cast<uint8_t*>(info->dlpi_addr + phdr->p_vaddr);
-                                    size_t seg_size = phdr->p_memsz;
-                                    bool writable = (phdr->p_flags & PF_W) != 0;
-                                    bool executable = (phdr->p_flags & PF_X) != 0;
-                                    if (seg_size > 0x100) {
-                                        segs->push_back({seg_start, seg_size, writable, executable});
-                                    }
-                                }
-                            }
-                            return 0;
-                        }, &segs);
-
-                        // Also add anonymous writable regions from /proc/self/maps. These are
-                        // heap/anon-mmap areas (no file backing) where the engine allocates
-                        // runtime structures like GUObjectArray. dl_iterate_phdr misses these.
-                        // Limit to a sane per-region size to avoid scanning enormous mappings.
-                        {
-                            FILE* maps = fopen("/proc/self/maps", "r");
-                            if (maps) {
-                                char line[512];
-                                while (fgets(line, sizeof(line), maps)) {
-                                    // Parse: start-end perms offset dev inode path
-                                    uintptr_t start = 0, end = 0;
-                                    char perms[8] = {};
-                                    if (sscanf(line, "%lx-%lx %7s", &start, &end, perms) != 3) continue;
-                                    // Must be writable and not executable
-                                    if (!strchr(perms, 'w')) continue;
-                                    if (strchr(perms, 'x')) continue;
-                                    // Must be anonymous (no file path) — detect by the line having
-                                    // no path after the inode field, or path is [heap]/[anon:...]
-                                    bool has_path = false;
-                                    const char* p = line;
-                                    // Skip 5 whitespace-separated fields to reach the path field
-                                    for (int f = 0; f < 5 && p; ++f) { p = strchr(p, ' '); if (p) ++p; }
-                                    if (p) {
-                                        while (*p == ' ') ++p;
-                                        if (*p != '\0' && *p != '\n') has_path = true;
-                                    }
-                                    if (has_path) continue;
-                                    size_t size = end - start;
-                                    if (size <= 0x100 || size > (size_t)512 * 1024 * 1024) continue;
-                                    segs.push_back({reinterpret_cast<uint8_t*>(start), size, true, false});
-                                    UE4SS_DBG("[UE4SS] collect_main_exe_segments: added anonymous rw region %p-%p (%zu bytes)\n",
-                                              (void*)start, (void*)end, size);
-                                }
-                                fclose(maps);
-                            }
-                        }
-                        return segs;
-                    };
-
-                    // Real is_readable: parse /proc/self/maps once and cache
-                    struct MapsRange { uintptr_t start; uintptr_t end; };
-                    std::vector<MapsRange> g_maps_ranges;
-                    auto load_maps = [&]() {
-                        g_maps_ranges.clear();
-                        FILE* f = fopen("/proc/self/maps", "r");
-                        if (!f) return;
-                        char line[512];
-                        while (fgets(line, sizeof(line), f)) {
-                            uintptr_t start, end;
-                            if (sscanf(line, "%lx-%lx", &start, &end) == 2) {
-                                g_maps_ranges.push_back({start, end});
-                            }
-                        }
-                        fclose(f);
-                    };
-                    auto is_readable = [&](uintptr_t addr, size_t len) -> bool {
-                        if (addr < 0x10000 || addr > 0x7fffffffffff) return false;
-                        uintptr_t end = addr + len;
-                        for (const auto& r : g_maps_ranges) {
-                            if (addr >= r.start && end <= r.end) return true;
-                        }
-                        return false;
-                    };
-
-                    auto validate_fuobjectarray = [&](uint8_t* candidate) -> bool {
-                        // Palworld uses the STOCK UE5.1 FUObjectArray layout (verified against
-                        // the community PalworldModding/UsefulFiles MemberVariableLayout.ini).
-                        // The layout (ABSOLUTE offsets from FUObjectArray base):
-                        //   +0x00 ObjFirstGCIndex (int32)
-                        //   +0x04 ObjLastNonGCIndex (int32)
-                        //   +0x08 MaxObjectsNotConsideredByGC (int32)
-                        //   +0x0C OpenForDisregardForGC (bool)
-                        //   +0x10 ObjObjects: TUObjectArray sub-struct starts here.
-                        //        Within TUObjectArray (relative to +0x10):
-                        //          Objects ptr at +0x00 (abs +0x10)
-                        //          PreAllocatedObjects at +0x08 (abs +0x18)
-                        //          MaxElements at +0x10 (abs +0x20)
-                        //          NumElements at +0x14 (abs +0x24)
-                        //          MaxChunks at +0x18 (abs +0x28)
-                        //          NumChunks at +0x1C (abs +0x2C)
-                        // FUObjectItem total size is 0x18 (24 bytes).
-                        int32_t obj_first_gc = *reinterpret_cast<int32_t*>(candidate + 0x00);
-                        if (obj_first_gc < 0 || obj_first_gc > 1000000) return false;
-
-                        int32_t obj_last_non_gc = *reinterpret_cast<int32_t*>(candidate + 0x04);
-                        if (obj_last_non_gc < 0 || obj_last_non_gc > 1000000) return false;
-
-                        int32_t max_not_gc = *reinterpret_cast<int32_t*>(candidate + 0x08);
-                        if (max_not_gc < 0 || max_not_gc > 1000000) return false;
-
-                        uint8_t open_disregard = *reinterpret_cast<uint8_t*>(candidate + 0x0C);
-                        if (open_disregard > 1) return false;
-
-                        // ObjObjects.Objects pointer (the chunk array ptr) at absolute +0x10
-                        void* objects_ptr = *reinterpret_cast<void**>(candidate + 0x10);
-                        if (objects_ptr == nullptr) return false;
-                        if (!is_readable(reinterpret_cast<uintptr_t>(objects_ptr), 8)) return false;
-
-                        // NumElements at absolute +0x24 (ObjObjects base 0x10 + TUObjectArray::NumElements 0x14)
-                        int32_t num_elements = *reinterpret_cast<int32_t*>(candidate + 0x24);
-                        if (num_elements < 1 || num_elements > 10000000) return false;
-
-                        // MaxChunks at absolute +0x28
-                        int32_t max_chunks = *reinterpret_cast<int32_t*>(candidate + 0x28);
-                        if (max_chunks <= 0 || max_chunks > 10000) return false;
-
-                        // NumChunks at absolute +0x2C
-                        int32_t num_chunks = *reinterpret_cast<int32_t*>(candidate + 0x2C);
-                        if (num_chunks < 0 || num_chunks > max_chunks) return false;
-                        if (num_chunks == 0) return false;
-                        // Note: num_chunks may be < max_chunks (the array grows). Don't require equality.
-
-                        if (num_elements > static_cast<int64_t>(num_chunks) * 65536 + 65536) return false;
-
-                        Unreal::FUObjectItem** chunks = *reinterpret_cast<Unreal::FUObjectItem***>(candidate + 0x10);
-                        if (chunks == nullptr) return false;
-                        if (!is_readable(reinterpret_cast<uintptr_t>(chunks), 8)) return false;
-
-                        void* first_chunk = *reinterpret_cast<void* volatile*>(chunks);
-                        if (first_chunk == nullptr) return false;
-                        if (!is_readable(reinterpret_cast<uintptr_t>(first_chunk), 64)) return false;
-
-                        // DEFINITIVE discriminator: the real GLOBAL GUObjectArray contains
-                        // objects of HUNDREDS of distinct classes (diverse vtables), while
-                        // false-positive per-class arrays (Palworld is heavily chunked-array
-                        // based) contain objects of only 1-3 classes. Sample 256 FUObjectItems
-                        // from chunk[0]; FUObjectItem size is 0x18 (24 bytes). Require both
-                        // >= 50 distinct valid UObjects AND >= 10 distinct valid vtables.
-                        constexpr int SAMPLE_COUNT = 256;
-                        constexpr int ITEM_SIZE = 0x18; // Palworld FUObjectItem is 24 bytes (verified via runtime inspection)
-                        if (!is_readable(reinterpret_cast<uintptr_t>(first_chunk), SAMPLE_COUNT * ITEM_SIZE)) return false;
-                        std::set<uintptr_t> distinct_valid;
-                        std::set<uintptr_t> distinct_vtables;
-                        for (int si = 0; si < SAMPLE_COUNT; si++) {
-                            void* obj = *reinterpret_cast<void* volatile*>(
-                                reinterpret_cast<uint8_t*>(first_chunk) + si * ITEM_SIZE);
-                            if (obj == nullptr) continue;
-                            uintptr_t obj_addr = reinterpret_cast<uintptr_t>(obj);
-                            if (obj_addr < 0x400000 || obj_addr > 0x7fffffffffff) continue;
-                            if (!is_readable(obj_addr, 8)) continue;
-                            void* vtable_ptr = *reinterpret_cast<void* volatile*>(obj);
-                            uintptr_t vt_addr = reinterpret_cast<uintptr_t>(vtable_ptr);
-                            if (vt_addr < 0x400000 || vt_addr > 0x7fffffffffff) continue;
-                            if (!is_readable(vt_addr, 8)) continue;
-                            distinct_valid.insert(obj_addr);
-                            distinct_vtables.insert(vt_addr);
-                        }
-                        // The global GUObjectArray has 1000s of objects across hundreds of
-                        // classes. Require >= 50 distinct objects AND >= 10 distinct vtables.
-                        // Per-class false positives max out at a few vtables.
-                        if (distinct_valid.size() < 50) return false;
-                        if (distinct_vtables.size() < 10) return false;
-
-                        return true;
-                    };
-
-                    // Deterministic AOB scan: find the engine's AddUObject code pattern.
-                    // This is the unique instruction sequence that writes a new UObject into
-                    // GUObjectArray. It reveals BOTH the Objects pointer location AND the
-                    // FUObjectItem size. The pattern (verified via disassembly on Palworld
-                    // v1.0.1) is:
-                    //   48 8B 05 ?? ?? ?? ??    mov rax, [rip+disp32]   # load ObjObjects.Objects ptr
-                    //   48 C1 E3 04             shl rbx, 4              # index * 16 (ITEM SIZE = 16)
-                    //   4C 89 34 18             mov [rax+rbx], r14      # store UObject*
-                    //   66 C7 44 18 08 02 00    mov word [rax+rbx+8], 2 # Flags
-                    // The `mov rax, [rip+disp32]` target = GUObjectArray.ObjObjects.Objects,
-                    // which is at FUObjectArray base + 0x10. So GUObjectArray base = target - 0x10.
-                    // This is deterministic: no false positives (the full pattern is unique).
-                    auto scan_code_refs = [&](std::vector<SegmentInfo>& segs) -> void* {
-                        // Pattern bytes (7 + 3 + 3 + 7 = 20 bytes). The disp32 (4 bytes at offset 3)
-                        // is a wildcard.
-                        const uint8_t pat[] = {
-                            0x48, 0x8B, 0x05, /*disp4 wild*/ 0,0,0,0,   // mov rax,[rip+disp32]
-                            0x48, 0xC1, 0xE3, 0x04,                      // shl rbx, 4
-                            0x4C, 0x89, 0x34, 0x18,                      // mov [rax+rbx],r14
-                            0x66, 0xC7, 0x44, 0x18, 0x08, 0x02, 0x00     // mov word [rax+rbx+8],2
-                        };
-                        const size_t patlen = sizeof(pat);
-
-                        for (const auto& seg : segs) {
-                            if (!seg.executable) continue;
-                            if (seg.size < patlen) continue;
-                            for (size_t off = 0; off + patlen <= seg.size; off++) {
-                                uint8_t* p = seg.start + off;
-                                bool match = true;
-                                for (size_t i = 0; i < patlen; i++) {
-                                    // skip the 4 disp32 bytes (offset 3,4,5,6)
-                                    if (i >= 3 && i <= 6) continue;
-                                    if (p[i] != pat[i]) { match = false; break; }
-                                }
-                                if (!match) continue;
-                                // Extract the rip-relative target of the `mov rax, [rip+disp32]`.
-                                int32_t disp = *reinterpret_cast<int32_t*>(p + 3);
-                                // next instruction (after the 7-byte mov) = p + 7
-                                uintptr_t objects_field = reinterpret_cast<uintptr_t>(p + 7) + disp;
-                                // objects_field = GUObjectArray + 0x10 (ObjObjects.Objects ptr)
-                                uint8_t* candidate = reinterpret_cast<uint8_t*>(objects_field) - 0x10;
-                                UE4SS_DBG("[UE4SS] AOB scan: AddUObject pattern at %p -> Objects@%p -> GUObjectArray base %p\n",
-                                          p, (void*)objects_field, candidate);
-                                // This is the DETERMINISTIC result: the AddUObject code pattern is
-                                // unique to GUObjectArray access, so the address it references IS the
-                                // real GUObjectArray. Return it directly (no heuristic validation —
-                                // the validation rejects the real array because FUObjectItem layout
-                                // assumptions don't match this build's in-memory state during boot).
-                                // Sanity-check only: the Objects pointer must be a valid readable address.
-                                void* objects_ptr = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(objects_field));
-                                if (objects_ptr != nullptr &&
-                                    reinterpret_cast<uintptr_t>(objects_ptr) > 0x10000 &&
-                                    reinterpret_cast<uintptr_t>(objects_ptr) < 0x7fffffffffff) {
-                                    UE4SS_DBG("[UE4SS] AOB scan: GUObjectArray confirmed at %p (Objects ptr = %p)\n", candidate, objects_ptr);
-                                    return reinterpret_cast<void*>(candidate);
-                                }
-                                UE4SS_DBG("[UE4SS] AOB scan: candidate at %p has invalid Objects ptr, continuing...\n", candidate);
-                            }
-                        }
-                        return nullptr;
-                    };
-
+                    // Verify the main executable's writable data, never unrelated heap arrays.
+                    // Palworld 1.1 Linux uses 24-byte entries and 65536 objects per chunk.
                     void* found_addr = nullptr;
-                    constexpr int MAX_RETRIES = 60;
-                    constexpr int RETRY_DELAY_MS = 500;
-
-                    // Addresses that failed the liveness check on a previous attempt.
-                    // Skipped on subsequent scans so we don't repeatedly re-test the
-                    // same stale false-positive structs.
-                    std::set<uintptr_t> rejected_addresses;
-
-                    for (int attempt = 0; attempt < MAX_RETRIES && !found_addr; attempt++)
-                    {
-                        if (attempt > 0)
-                        {
-                            UE4SS_DBG( "[UE4SS] Heuristic scan: retry %d/%d (waiting %dms for engine to initialize GUObjectArray)...\n", attempt, MAX_RETRIES, RETRY_DELAY_MS);
-                            std::this_thread::sleep_for(std::chrono::milliseconds(RETRY_DELAY_MS));
-                        }
-
-                        load_maps();
-                        auto segments = collect_main_exe_segments();
-                        if (attempt == 0)
-                        {
-                            UE4SS_DBG( "[UE4SS] Heuristic scan: found %zu segments in main executable\n", segments.size());
-                        }
-
-                        // Phase 1: Patternsleuth Linux patterns for GUObjectArray.
-                        // On Linux PIE binaries, GUObjectArray (in BSS) is loaded as a 32-bit
-                        // immediate via `MOV EDI, imm32` (opcode BF). The two patterns below
-                        // are from the patternsleuth library (resolvers/unreal/guobject_array.rs)
-                        // and independently identify the same address. This is deterministic:
-                        // both patterns must agree.
-                        if (!found_addr)
-                        {
-                            // Pattern 1: 41 39 EE 0F 8E [4 wild] BF [4 capture] 48 8B 74 24 10 E8 [4 wild] E9
-                            // Pattern 2: 8B 6F [1 wild] 4C 89 F7 31 F6 E8 [4 wild] 41 39 EF 7E 0D BF [4 capture] 48 89 DE E8
-                            const uint8_t p1_start[] = {0x41, 0x39, 0xEE, 0x0F, 0x8E};
-                            const uint8_t p1_after[] = {0x48, 0x8B, 0x74, 0x24, 0x10, 0xE8};
-                            const uint8_t p2_start[] = {0x8B, 0x6F};
-                            const uint8_t p2_mid[] = {0x4C, 0x89, 0xF7, 0x31, 0xF6, 0xE8};
-                            const uint8_t p2_after_capture[] = {0x41, 0x39, 0xEF, 0x7E, 0x0D, 0xBF};
-                            const uint8_t p2_suffix[] = {0x48, 0x89, 0xDE, 0xE8};
-
-                            std::set<uint32_t> candidates;
-                            for (const auto& seg : segments)
-                            {
-                                if (!seg.executable || seg.size < 30) continue;
-                                for (size_t off = 0; off + 30 <= seg.size; off++)
-                                {
-                                    uint8_t* p = seg.start + off;
-                                    // Pattern 1
-                                    if (off + 25 <= seg.size &&
-                                        memcmp(p, p1_start, 5) == 0 &&
-                                        p[9] == 0xBF &&
-                                        memcmp(p + 14, p1_after, 6) == 0)
-                                    {
-                                        uint32_t imm = *reinterpret_cast<uint32_t*>(p + 10);
-                                        if (imm >= 0x100000 && imm <= 0xc2e5000)
-                                            candidates.insert(imm);
-                                    }
-                                    // Pattern 2
-                                    if (off + 27 <= seg.size &&
-                                        memcmp(p, p2_start, 2) == 0 &&
-                                        memcmp(p + 3, p2_mid, 6) == 0 &&
-                                        memcmp(p + 13, p2_after_capture, 6) == 0 &&
-                                        memcmp(p + 23, p2_suffix, 4) == 0)
-                                    {
-                                        uint32_t imm = *reinterpret_cast<uint32_t*>(p + 19);
-                                        if (imm >= 0x100000 && imm <= 0xc2e5000)
-                                            candidates.insert(imm);
-                                    }
+                    constexpr int MAX_RETRIES = 1;
+                    struct Matches { void* base{}; unsigned count{}; } result;
+                    dl_iterate_phdr([](dl_phdr_info* info, size_t, void* data) -> int {
+                        if (info->dlpi_name && *info->dlpi_name) return 0;
+                        auto& matches = *static_cast<Matches*>(data);
+                        auto read_local = [](uintptr_t address, void* out, size_t bytes) {
+                            iovec local{out, bytes}, remote{reinterpret_cast<void*>(address), bytes};
+                            return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(bytes);
+                        };
+                        for (int n = 0; n < info->dlpi_phnum; ++n) {
+                            const auto& ph = info->dlpi_phdr[n];
+                            if (ph.p_type != PT_LOAD || !(ph.p_flags & PF_W) || !(ph.p_flags & PF_R)) continue;
+                            const uintptr_t base = info->dlpi_addr + ph.p_vaddr;
+                            for (uintptr_t p = base + 16; p + 32 <= base + ph.p_memsz; p += 8) {
+                                uint32_t fields[4];
+                                memcpy(fields, reinterpret_cast<void*>(p + 16), sizeof fields);
+                                auto [capacity, count, max_chunks, chunks] = fields;
+                                if (!max_chunks || max_chunks > 4096 || capacity != max_chunks * 65536u ||
+                                    count < 10000 || count > capacity || chunks > max_chunks ||
+                                    chunks < (count + 65535u) / 65536u) continue;
+                                uintptr_t table{}, first{};
+                                memcpy(&table, reinterpret_cast<void*>(p), sizeof table);
+                                if (!read_local(table, &first, sizeof first)) continue;
+                                uintptr_t sample[100][3];
+                                if (!read_local(first, sample, sizeof sample)) continue;
+                                unsigned hits = 0;
+                                for (uint32_t i = 1; i < 100; ++i) {
+                                    uint32_t index{};
+                                    auto obj = sample[i][0];
+                                    if (obj && !(obj & 7) && read_local(obj + 12, &index, sizeof index) && index == i) ++hits;
                                 }
-                            }
-                            if (candidates.size() == 1)
-                            {
-                                uint32_t addr = *candidates.begin();
-                                UE4SS_DBG("[UE4SS] Patternsleuth Linux scan: GUObjectArray at 0x%x\n", addr);
-                                found_addr = reinterpret_cast<void*>(addr);
-                            }
-                            else if (candidates.size() > 1)
-                            {
-                                UE4SS_DBG("[UE4SS] Patternsleuth Linux scan: %zu candidates, ambiguous\n", candidates.size());
+                                if (hits < 95) continue;
+                                matches.base = reinterpret_cast<void*>(p - 16);
+                                ++matches.count;
+                                fprintf(stderr, "[Haven] GUObjectArray %p, %u objects, %u/99 indices verified\n", matches.base, count, hits);
                             }
                         }
-
-                        // Phase 2: Data-based scan (fallback: scan writable segments directly)
-                        if (!found_addr)
-                        {
-                            if (attempt == 0)
-                            {
-                                UE4SS_DBG( "[UE4SS] Heuristic scan: code scan found nothing, trying data scan...\n");
-                            }
-                            for (const auto& seg : segments)
-                            {
-                                if (!seg.writable) continue;
-                                for (size_t offset = 0; offset + 0xB8 <= seg.size; offset += 8)
-                                {
-                                    uint8_t* candidate = seg.start + offset;
-                                    if (validate_fuobjectarray(candidate))
-                                    {
-                                        // Skip addresses we already rejected via liveness check.
-                                        uintptr_t candidate_key = reinterpret_cast<uintptr_t>(candidate);
-                                        if (rejected_addresses.count(candidate_key))
-                                        {
-                                            continue;
-                                        }
-                                        // Liveness check: the live GUObjectArray grows continuously as the engine
-                                        // runs. For candidates with a LOW count (< 1000), require monotonic
-                                        // growth across 3 samples (the array is still bootstrapping). For
-                                        // candidates with a HIGH count (>= 1000), the strict 50-distinct-
-                                        // UObject validation already discriminates strongly, so we skip the
-                                        // growth requirement (the count may be momentarily stable at idle)
-                                        // and just re-validate to reject transient/overwritten structs.
-                                        int32_t first_count = *reinterpret_cast<int32_t*>(candidate + 0x24);
-                                        bool live = true;
-                                        if (first_count < 1000)
-                                        {
-                                            UE4SS_DBG( "[UE4SS] Heuristic scan: candidate at %p (count=%d), running liveness check...\n", candidate, first_count);
-                                            live = false;
-                                            int32_t prev = first_count;
-                                            for (int sample = 0; sample < 3; ++sample)
-                                            {
-                                                std::this_thread::sleep_for(std::chrono::milliseconds(400));
-                                                int32_t cur = *reinterpret_cast<int32_t*>(candidate + 0x24);
-                                                if (cur <= prev || cur < 1 || cur > 10000000)
-                                                {
-                                                    UE4SS_DBG( "[UE4SS] Heuristic scan: candidate at %p failed liveness at sample %d (prev=%d cur=%d)\n", candidate, sample, prev, cur);
-                                                    live = false;
-                                                    break;
-                                                }
-                                                prev = cur;
-                                                live = true;
-                                            }
-                                            if (!live)
-                                            {
-                                                UE4SS_DBG( "[UE4SS] Heuristic scan: rejecting candidate at %p (not monotonically growing, not the live GUObjectArray)\n", candidate);
-                                                rejected_addresses.insert(candidate_key);
-                                                continue;
-                                            }
-                                            UE4SS_DBG( "[UE4SS] Heuristic scan: candidate at %p is live (elements grew %d -> %d monotonically)\n", candidate, first_count, prev);
-                                        }
-                                        // Final re-validation: transient BSS structs can pass the initial
-                                        // validate_fuobjectarray but get overwritten by the time we re-check.
-                                        if (!validate_fuobjectarray(candidate))
-                                        {
-                                            UE4SS_DBG( "[UE4SS] Heuristic scan: candidate at %p failed re-validation (transient/overwritten)\n", candidate);
-                                            rejected_addresses.insert(candidate_key);
-                                            continue;
-                                        }
-                                        UE4SS_DBG( "[UE4SS] Heuristic scan: accepting candidate at %p (count=%d, passed distinct-UObject validation)\n", candidate, first_count);
-                                        found_addr = candidate;
-                                        UE4SS_DBG( "[UE4SS] Heuristic scan: FUObjectArray candidate found at %p (segment offset 0x%zx, attempt %d)\n", found_addr, offset, attempt);
-                                        break;
-                                    }
-                                }
-                                if (found_addr) break;
-                            }
-                        }
-                    }
+                        return 1;
+                    }, &result);
+                    if (result.count == 1) found_addr = result.base;
+                    else throw std::runtime_error("Expected one validated Palworld object array");
 
                     if (found_addr)
                     {

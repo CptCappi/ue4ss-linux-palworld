@@ -820,7 +820,14 @@ namespace RC::Unreal::UnrealInitializer
     };
 
     extern "C" {
+#ifdef __linux__
+        static bool ps_scan(PsCtx&, PsScanResults&) {
+            throw std::runtime_error("Missing native Linux resolver, Windows PS scan unavailable");
+        }
+#else
         bool ps_scan(PsCtx& ctx, PsScanResults& results);
+#endif
+
     }
 
     auto ScanGame() -> void
